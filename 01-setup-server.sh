@@ -35,11 +35,11 @@ if [[ -z "${VM_IP:-}" ]]; then
 fi
 echo "Menggunakan VM_IP=$VM_IP"
 
-echo "[1/7] Update & install dependencies (Podman, BIND9, Nginx, UFW)..."
+echo "[1/8] Update & install dependencies (Podman, BIND9, Nginx, UFW)..."
 sudo apt update && sudo apt install -y \
   podman podman-compose bind9 bind9utils nginx ufw curl
 
-echo "[2/7] Konfigurasi BIND9 DNS lokal ($ZONE -> $VM_IP)..."
+echo "[2/8] Konfigurasi BIND9 DNS lokal ($ZONE -> $VM_IP)..."
 sudo tee /etc/bind/named.conf.local > /dev/null <<EOF
 zone "$ZONE" {
     type master;
@@ -68,7 +68,7 @@ sudo named-checkzone "$ZONE" "/etc/bind/db.$ZONE"
 sudo systemctl enable --now named
 sudo systemctl restart named
 
-echo "[3/7] Menyiapkan direktori & file Podman Compose..."
+echo "[3/8] Menyiapkan direktori & file Podman Compose..."
 mkdir -p "$PROJECT_DIR"
 cd "$PROJECT_DIR"
 
@@ -169,10 +169,10 @@ volumes:
   nextcloud_data:
 EOF
 
-echo "[4/7] Menjalankan stack Podman..."
+echo "[4/8] Menjalankan stack Podman..."
 podman-compose up -d
 
-echo "[5/7] Menunggu container db & app siap..."
+echo "[5/8] Menunggu container db & app siap..."
 # 1) Tunggu MariaDB benar-benar menerima koneksi.
 for i in $(seq 1 60); do
   if podman-compose exec -T db mariadb-admin ping --silent >/dev/null 2>&1; then
@@ -194,7 +194,7 @@ done
 podman-compose exec -T -u www-data app test -f /var/www/html/occ \
   || { echo "ERROR: /var/www/html/occ belum ada, entrypoint app gagal. Cek: podman logs nextcloud-podman_app_1" >&2; exit 1; }
 
-echo "[6/7] Inisialisasi Nextcloud (occ)..."
+echo "[6/8] Inisialisasi Nextcloud (occ)..."
 # Idempoten: kalau sudah terpasang, lewati install.
 if podman-compose exec -T -u www-data app php occ status 2>/dev/null | grep -q "installed: true"; then
   echo "  Nextcloud sudah terpasang, melewati maintenance:install."
@@ -212,7 +212,7 @@ fi
 podman-compose exec -T -u www-data app php occ config:system:set trusted_domains 1 --value="$VM_IP"
 podman-compose exec -T -u www-data app php occ config:system:set trusted_domains 2 --value="$DOMAIN"
 
-echo "[7/7] Konfigurasi Nginx reverse proxy (HTTP port 80) & Firewall UFW..."
+echo "[7/8] Konfigurasi Nginx reverse proxy (HTTP port 80) & Firewall UFW..."
 sudo tee "/etc/nginx/sites-available/$DOMAIN.conf" > /dev/null <<EOF
 server {
     listen 80;
@@ -252,7 +252,7 @@ sudo ufw --force enable
 # -----------------------------------------------------------------------------
 # Helper CLI "nextcloud" (add user / add domain / list / del / status)
 # -----------------------------------------------------------------------------
-echo "[7/7] Memasang helper CLI 'nextcloud' di /usr/local/bin..."
+echo "[8/8] Memasang helper CLI 'nextcloud' di /usr/local/bin..."
 HELPER_SRC="$(dirname "$0")/nextcloud"
 if [[ -f "$HELPER_SRC" ]]; then
   sudo install -m 755 "$HELPER_SRC" /usr/local/bin/nextcloud
