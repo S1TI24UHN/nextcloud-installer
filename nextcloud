@@ -132,10 +132,14 @@ Pemakaian:
   nextcloud add domain                  (dialog interaktif)
   nextcloud add domain cloud.gns3.lab
   nextcloud add domain --domain https://cloud.gns3.lab
+  nextcloud add domain cloud.gns3.lab --set-url
+  nextcloud add domain cloud.gns3.lab --set-url=https://cloud.gns3.lab
 
 Catatan: skema http(s):// dan path dibuang otomatis; yang disimpan host[:port].
 Opsi:
   --domain, --url <domain>   domain / URL yang ditambahkan
+  --set-url [<url>]          sekalian set overwrite.cli.url + overwriteprotocol
+                             (default: https://<domain>). Tanpa nilai = https://<domain>
   -h, --help                 tampilkan bantuan ini
 H
 }
@@ -247,14 +251,18 @@ Lanjut buat user ini?"
 cmd_add_domain() {
   local nc_domain=""
   local arg_domain=""
+  local set_url="no"
+  local set_url_val=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --domain)  nc_domain="$2"; shift 2 ;;
       --url)     nc_domain="$2"; shift 2 ;;
+      --set-url) set_url="yes"; shift ;;
+      --set-url=*) set_url="yes"; set_url_val="${1#--set-url=}"; shift ;;
       -h|--help) help_add_domain; exit 0 ;;
       -*)        die "opsi tidak dikenal: $1" ;;
-      *)        [[ -z "$arg_domain" ]] && arg_domain="$1" || die "argumen berlebih: $1"; shift ;;
+      *)         [[ -z "$arg_domain" ]] && arg_domain="$1" || die "argumen berlebih: $1"; shift ;;
     esac
   done
   nc_domain="${nc_domain:-$arg_domain}"
@@ -266,6 +274,21 @@ cmd_add_domain() {
     nc_domain="$ASK_RESULT"
   fi
   [[ -n "$nc_domain" ]] || die "domain tidak boleh kosong"
+
+  # --set-url tanpa nilai eksplisit: tanya (kalau interaktif) atau pakai https://<domain>
+  if [[ "$set_url" == "yes" && -z "$set_url_val" ]]; then
+    local suggested="https://$nc_domain"
+    suggested="${suggested#*://}"; suggested="https://${suggested%%/*}"
+    if have_tui; then
+      ask "Set overwrite.cli.url" "URL untuk overwrite.cli.url (dipakai Nextcloud untuk generate link):" "$suggested" || set_url_val="$suggested"
+      set_url_val="${ASK_RESULT:-$suggested}"
+    elif [[ -t 0 ]]; then
+      ask "Set overwrite.cli.url" "URL untuk overwrite.cli.url (dipakai Nextcloud untuk generate link):" "$suggested" || set_url_val="$suggested"
+      set_url_val="${ASK_RESULT:-$suggested}"
+    else
+      set_url_val="$suggested"
+    fi
+  fi
   # rapikan: buang skema & path, ambil host[:port] saja
   nc_domain="${nc_domain#http://}"
   nc_domain="${nc_domain#https://}"
@@ -282,14 +305,38 @@ cmd_add_domain() {
   # trusted_domains index dimulai 0 (localhost default) -> kalau 3 entri, index baru = 3
   local idx="$last"
 
-  yesno "Konfirmasi" "Tambah trusted domain:
+  local confirm_msg="Tambah trusted domain:
   $nc_domain
 
-(pada index $idx)
-Lanjut?" "yes" || { echo "Dibatalkan."; exit 0; }
+(pada index $idx)"
+  if [[ "$set_url" == "yes" ]]; then
+    local proto="${set_url_val%%://*}"
+    if [[ "$proto" != "http" && "$proto" != "https" ]]; then
+      die "--set-url harus full URL (http://... atau https://...), dapat: $set_url_val"
+    fi
+    confirm_msg="$confirm_msg
+
+Sekaligus set:
+  overwrite.cli.url = $set_url_val
+  overwriteprotocol = $proto"
+  fi
+  confirm_msg="$confirm_msg
+
+Lanjut?"
+
+  yesno "Konfirmasi" "$confirm_msg" "yes" || { echo "Dibatalkan."; exit 0; }
 
   occ config:system:set trusted_domains "$idx" --value="$nc_domain"
   echo "SELESAI: trusted domain '$nc_domain' ditambahkan (index $idx)."
+
+  if [[ "$set_url" == "yes" ]]; then
+    local proto="${set_url_val%%://*}"
+    occ config:system:set overwrite.cli.url --value="$set_url_val"
+    occ config:system:set overwriteprotocol --value="$proto"
+    echo "SELESAI: overwrite.cli.url = $set_url_val"
+    echo "SELESAI: overwriteprotocol = $proto"
+  fi
+
   echo "-- Daftar sekarang:"
   occ config:system:get trusted_domains
 }

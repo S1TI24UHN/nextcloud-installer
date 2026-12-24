@@ -59,7 +59,23 @@ nextcloud add user --user andi --name "Andi" --email andi@gns3.lab \
 nextcloud add group devops
 nextcloud group adduser andi devops
 nextcloud add domain https://drive.gns3.lab
+nextcloud add domain cloud.gns3.lab --set-url              # + overwrite.cli.url & overwriteprotocol
+nextcloud add domain cloud.gns3.lab --set-url=https://cloud.gns3.lab
 ```
+
+### `add domain --set-url`
+
+`trusted_domains` dan `overwrite.cli.url` beda hal:
+
+| Kunci | Gunanya |
+|---|---|
+| `trusted_domains` | daftar host yang boleh mengakses Nextcloud (cegah "untrusted domain") |
+| `overwrite.cli.url` | base URL untuk generate link absolut (email, share, well-known) |
+| `overwriteprotocol` | skema yang dipakai di link (`http`/`https`) |
+
+`--set-url` mengisi `overwrite.cli.url = https://<domain>` **dan** `overwriteprotocol = https`
+sekaligus. Tanpa nilai → default `https://<domain>`; dengan nilai → URL harus diawali
+`http://` atau `https://` (divalidasi sebelum ada perubahan ditulis).
 
 ## Konfigurasi default
 
