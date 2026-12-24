@@ -1,14 +1,15 @@
 # Nextcloud Installer (Podman + Nginx + BIND9)
 
-Installer Nextcloud untuk VM Ubuntu di lab GNS3. Semua service jalan di dalam VM:
+Installer Nextcloud untuk VM Ubuntu di lab GNS3. **Satu script menjalankan semuanya
+di VM, termasuk HTTPS** (mkcert dibuat di VM). Host cuma perlu impor root CA-nya.
 
 ```
                 host (Fedora)                    VM Ubuntu 192.168.100.75
         ┌────────────────────────────┐      ┌──────────────────────────────────────┐
-        │ 02-setup-host-ssl.sh       │      │ Nginx host :80 → :443                │
-        │  mkcert → scp → ssh ───────┼─────▶│   └─ reverse proxy 127.0.0.1:8080    │
-        └────────────────────────────┘      │ Podman compose:                      │
-                                            │   web (nginx:alpine) :8080 → :80     │
+        │ 02-import-ca.sh (opsional) │      │ Nginx host :80 → :443 (mkcert)       │
+        │  ambil rootCA.pem ◀────────┼──────┤   └─ reverse proxy 127.0.0.1:8080    │
+        │  impor ke trust store host │      │ Podman compose:                      │
+        └────────────────────────────┘      │   web (nginx:alpine) :8080 → :80     │
                                             │   app (nextcloud:fpm) :9000          │
                                             │   db  (mariadb:10.11)                │
                                             │   redis                              │
@@ -19,8 +20,8 @@ Installer Nextcloud untuk VM Ubuntu di lab GNS3. Semua service jalan di dalam VM
 
 | File | Dijalankan di | Fungsi |
 |---|---|---|
-| `01-setup-server.sh` | **di dalam VM Ubuntu** | Podman, BIND9, Nginx, stack Nextcloud, UFW, pasang CLI `nextcloud` |
-| `02-setup-host-ssl.sh` | **di host** (Fedora) | `mkcert` → kirim cert ke VM → vhost HTTPS 443 → set `occ` ke https |
+| `01-setup-server.sh` | **di dalam VM Ubuntu** | Podman, BIND9, Nginx HTTP, stack Nextcloud, UFW, **HTTPS via mkcert**, CLI `nextcloud` |
+| `02-import-ca.sh` | **di host** (opsional) | Ambil `rootCA.pem` dari VM → impor ke trust store host |
 | `nextcloud` | di VM (`/usr/local/bin/nextcloud`) | CLI manajemen user, group, trusted domain |
 
 ---
@@ -30,12 +31,13 @@ Installer Nextcloud untuk VM Ubuntu di lab GNS3. Semua service jalan di dalam VM
 Di **host**:
 
 - SSH key yang bisa login ke VM sebagai `ubuntu` (uji: `ssh ubuntu@192.168.100.75`)
-- Untuk `02-setup-host-ssl.sh`: `mkcert` (di-install otomatis), `scp`, `ssh`, `curl`
+- `ssh`, `scp`, `curl` (untuk SSH ke VM dan verifikasi)
+- Untuk mengimpor CA ke trust store sistem: `sudo` (atau jalankan perintahnya manual)
 - Kalau VM belum ada di `/etc/hosts`, tambahkan:
   ```
   192.168.100.75  cloud.gns3.lab
   ```
-  (paling mudah: arahkan resolver host ke BIND9 VM, atau pakai entri hosts di atas)
+  (`02-import-ca.sh` menambahkan ini otomatis bila belum ada)
 
 Di **VM**:
 
@@ -72,21 +74,23 @@ cd /tmp
 bash 01-setup-server.sh          # helper ditemukan di /tmp/nextcloud
 ```
 
-### Yang dilakukan script (8 langkah)
+### Yang dilakukan script (9 langkah)
 
 | Langkah | Aksi |
 |---|---|
-| `[1/8]` | `apt install podman podman-compose bind9 bind9utils nginx ufw curl` |
-| `[2/8]` | BIND9: zone `gns3.lab` (`ns1.gns3.lab`, `cloud.gns3.lab` → IP VM) + restart `named` |
-| `[3/8]` | Buat `~/nextcloud-podman/{nginx.conf,compose.yaml}` |
-| `[4/8]` | `podman-compose up -d` (db, redis, app, web) |
-| `[5/8]` | Tunggu `db` menerima koneksi + `/var/www/html/occ` muncul |
-| `[6/8]` | `occ maintenance:install` (idempoten) + set `trusted_domains` |
-| `[7/8]` | Vhost Nginx host (`:80` → `127.0.0.1:8080`) + UFW |
-| `[8/8]` | Pasang helper CLI ke `/usr/local/bin/nextcloud` |
+| `[1/9]` | `apt install podman podman-compose bind9 bind9utils nginx ufw curl libnss3-tools` + unduh `mkcert` |
+| `[2/9]` | BIND9: zone `gns3.lab` (`ns1.gns3.lab`, `cloud.gns3.lab` → IP VM) + restart `named` |
+| `[3/9]` | Buat `~/nextcloud-podman/{nginx.conf,compose.yaml}` |
+| `[4/9]` | `podman-compose up -d` (db, redis, app, web) |
+| `[5/9]` | Tunggu `db` menerima koneksi + `/var/www/html/occ` muncul |
+| `[6/9]` | `occ maintenance:install` (idempoten) + set `trusted_domains` |
+| `[7/9]` | Vhost Nginx host HTTP (`:80` → `127.0.0.1:8080`) + UFW |
+| `[8/9]` | **HTTPS**: `mkcert -install` di VM → cert `cloud.gns3.lab` + `*.gns3.lab` + IP → vhost 443 + redirect 80→443 → `occ` `overwriteprotocol=https`, `overwrite.cli.url=https://<domain>` |
+| `[9/9]` | Pasang helper CLI ke `/usr/local/bin/nextcloud`, lalu cetak info root CA untuk diimpor ke host |
 
 Script **aman dijalankan ulang** (idempoten): kalau Nextcloud sudah terpasang,
-langkah install dilewati; rule UFW yang sudah ada tidak diduplikasi.
+langkah install dilewati; rule UFW yang sudah ada tidak diduplikasi; vhost + cert
+digenerate ulang.
 
 ### Override konfigurasi lewat environment
 
@@ -105,40 +109,46 @@ ssh ubuntu@192.168.100.75 '
   podman ps                                          # 4 container Up
   systemctl is-active nginx named ufw                # active semua
   podman exec -u www-data nextcloud-podman_app_1 php occ status | grep installed
-  curl -s -o /dev/null -w "%{http_code}\n" -H "Host: cloud.gns3.lab" http://127.0.0.1/login
+  curl -s -o /dev/null -w "%{http_code} -> %{redirect_url}\n" -H "Host: cloud.gns3.lab" http://127.0.0.1/
+  curl -s -o /dev/null -w "%{http_code}\n" --cacert ~/.local/share/mkcert/rootCA.pem \
+    --resolve cloud.gns3.lab:443:127.0.0.1 https://cloud.gns3.lab/login
 '
 ```
 
-Hasil: `installed: true` dan `200`. Buka `http://cloud.gns3.lab` — login pakai
-`admin` / `AdminKuat2026!`.
+Hasil: `installed: true`, `301 -> https://cloud.gns3.lab/`, dan `200`.
+Buka `https://cloud.gns3.lab` — login `admin` / `AdminKuat2026!`.
 
 ---
 
-## 3. Mengaktifkan HTTPS (`02-setup-host-ssl.sh`)
+## 3. Impor root CA ke host (`02-import-ca.sh`, opsional)
 
-Jalankan **dari host** (bukan dari VM):
+Sertifikat HTTPS dibuat oleh **root CA mkcert yang hidup di VM**. Supaya browser
+dan `curl` di host memercayainya, root CA itu perlu diimpor sekali ke host:
 
 ```bash
 cd NextCloud/
-VM_IP=192.168.100.75 ./02-setup-host-ssl.sh
-# atau pakai SSH key tertentu:
-SSH_KEY=~/.ssh/lab_gns3 VM_IP=192.168.100.75 ./02-setup-host-ssl.sh
+SSH_KEY=~/.ssh/lab_gns3 VM_IP=192.168.100.75 ./02-import-ca.sh
 ```
 
 | Langkah | Aksi |
 |---|---|
-| `[1/5]` | Install `mkcert` + `nss-tools` (`dnf`, atau `apt` kalau Debian/Ubuntu) |
-| `[2/5]` | `mkcert -install`, generate `cloud.gns3.lab.crt/.key` untuk `cloud.gns3.lab`, `*.gns3.lab`, dan IP VM |
-| `[3/5]` | Susun vhost HTTPS (`:80` → redirect ke `:443`, TLS 1.2/1.3, HSTS, proxy ke `:8080`) |
-| `[4/5]` | `scp` cert + vhost + key ke VM |
-| `[5/5]` | Di VM: pasang `/etc/nginx/ssl/*`, ganti vhost, `nginx -t`, restart, set `occ` `overwriteprotocol=https` + `overwrite.cli.url=https://cloud.gns3.lab` |
+| `[1/4]` | Cari `rootCA.pem` di VM (`~/.local/share/mkcert/`, `/root/...`) → `scp` ke `~/nextcloud-rootCA.pem` |
+| `[2/4]` | Pasang ke trust store sistem host (`trust anchor` di Fedora, `update-ca-certificates` di Debian) — kalau `sudo` butuh password, perintah manualnya dicetak |
+| `[3/4]` | Pasang ke NSS DB browser (`certutil`) bila ada |
+| `[4/4]` | Tambah `/etc/hosts` bila `cloud.gns3.lab` belum resolve, lalu `curl -I https://cloud.gns3.lab` |
 
-Setelah itu: `curl -I https://cloud.gns3.lab`.
+Kalau tidak mau pakai skrip, cukup satu langkah manual dari host:
 
-> Uji dari host perlu nama `cloud.gns3.lab` teresolusi. Tambahkan di
-> `/etc/hosts` host: `192.168.100.75  cloud.gns3.lab`.
-> Untuk browser, sertifikat `mkcert` harus dipercaya di mesin yang membuka
-> (jalankan `mkcert -install` di mesin itu).
+```bash
+scp ubuntu@192.168.100.75:/home/ubuntu/.local/share/mkcert/rootCA.pem ~/nextcloud-rootCA.pem
+sudo trust anchor --store ~/nextcloud-rootCA.pem        # Fedora
+# atau: sudo cp ~/nextcloud-rootCA.pem /usr/local/share/ca-certificates/nextcloud-rootCA.crt && sudo update-ca-certificates
+```
+
+> Browser berbasis NSS (Firefox/Chrome) juga bisa: impor file
+> `~/nextcloud-rootCA.pem` lewat Settings → Certificates, atau jalankan
+> `mkcert -install` di host lalu impor CA VM ini.
+> Tanpa impor CA, HTTPS tetap jalan tapi browser menampilkan peringatan sertifikat.
 
 ---
 
@@ -231,8 +241,8 @@ Ada tiga kunci konfigurasi yang sering dikira sama — bedanya:
 | Kunci | Gunanya | Diatur oleh |
 |---|---|---|
 | `trusted_domains` | daftar host yang **boleh mengakses** Nextcloud (mencegah error "Access through untrusted domain") | `nextcloud add domain` |
-| `overwrite.cli.url` | **base URL** untuk generate link absolut (email notifikasi, link share, well-known) | `add domain --set-url` atau `02-setup-host-ssl.sh` |
-| `overwriteprotocol` | skema yang dipakai di link (`http` / `https`) | `add domain --set-url` atau `02-setup-host-ssl.sh` |
+| `overwrite.cli.url` | **base URL** untuk generate link absolut (email notifikasi, link share, well-known) | `add domain --set-url` atau langkah `[8/9]` di `01-setup-server.sh` |
+| `overwriteprotocol` | skema yang dipakai di link (`http` / `https`) | `add domain --set-url` atau langkah `[8/9]` di `01-setup-server.sh` |
 
 ```bash
 nextcloud add domain cloud.gns3.lab --set-url
@@ -272,7 +282,7 @@ Catatan:
 | Link di email/share masih `http://localhost` | `overwrite.cli.url` belum di-set → `nextcloud add domain <domain> --set-url` |
 | `apt` gagal: `Could not get lock /var/lib/dpkg/lock-frontend` | ada `unattended-upgrade` jalan → tunggu: `while sudo fuser /var/lib/dpkg/lock-frontend; do sleep 5; done` |
 | DNS `cloud.gns3.lab` tidak resolve dari host | tambah `/etc/hosts`, atau arahkan resolver ke `192.168.100.75` |
-| `curl https://...` gagal walau nginx jalan | cert belum dipercaya → `mkcert -install` di mesin yang mengakses |
+| `curl https://...` gagal: `unable to get local issuer certificate` | root CA VM belum diimpor ke host → jalankan `02-import-ca.sh`, atau `curl --cacert ~/nextcloud-rootCA.pem ...` |
 | VM GNS3 tiba-tiba tidak bisa di-ssh | cek disk host (`df -h /home`): QEMU bisa `paused (io-error)` kalau disk penuh |
 
 Perintah diagnosa singkat di VM:
@@ -298,7 +308,7 @@ podman exec -u www-data nextcloud-podman_app_1 php occ config:system:get trusted
 | `DB_NAME` / `DB_USER` | `nextcloud` / `ncuser` | database MariaDB |
 | `DB_PASS` / `DB_ROOT_PASS` | lihat script | ganti sebelum dipakai di luar lab |
 | `NC_ADMIN` / `NC_ADMIN_PASS` | `admin` / `AdminKuat2026!` | akun admin Nextcloud |
-| `VM_USER` | `ubuntu` | dipakai `02-setup-host-ssl.sh` |
+| `VM_USER` | `ubuntu` | dipakai `02-import-ca.sh` |
 
 Helper `nextcloud` membaca env berikut:
 

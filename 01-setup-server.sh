@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
 # 01-setup-server.sh
-# Dijalankan DI DALAM VM UBUNTU (server Nextcloud).
-#   - Install Podman, BIND9, Nginx, UFW
+# Dijalankan DI DALAM VM UBUNTU (server Nextcloud). Satu script untuk semuanya:
+#   - Install Podman, BIND9, Nginx, UFW, mkcert
 #   - DNS lokal: cloud.gns3.lab -> IP VM
 #   - Stack Nextcloud via podman-compose (mariadb + redis + app + web:8080)
 #   - Nginx reverse proxy HTTP (port 80) -> 127.0.0.1:8080
+#   - HTTPS: mkcert di VM -> cert cloud.gns3.lab + *.gns3.lab + IP VM
+#            vhost 443 + redirect 80->443, occ overwriteprotocol=https
 #   - Firewall UFW
-# HTTPS diaktifkan belakangan oleh 02-setup-host-ssl.sh (dijalankan dari host).
+#   - Helper CLI 'nextcloud'
+# Setelah selesai: impor root CA dari VM ke host (perintah dicetak di akhir).
 # =============================================================================
 set -euo pipefail
 
@@ -17,6 +20,8 @@ set -euo pipefail
 DOMAIN="cloud.gns3.lab"
 ZONE="gns3.lab"
 PROJECT_DIR="$HOME/nextcloud-podman"
+SSL_DIR="/etc/nginx/ssl"
+CA_DIR="$HOME/.local/share/mkcert"     # lokasi rootCA.pem hasil `mkcert -install`
 
 DB_NAME="nextcloud"
 DB_USER="ncuser"
@@ -35,11 +40,15 @@ if [[ -z "${VM_IP:-}" ]]; then
 fi
 echo "Menggunakan VM_IP=$VM_IP"
 
-echo "[1/8] Update & install dependencies (Podman, BIND9, Nginx, UFW)..."
+echo "[1/9] Update & install dependencies (Podman, BIND9, Nginx, UFW, mkcert)..."
 sudo apt update && sudo apt install -y \
-  podman podman-compose bind9 bind9utils nginx ufw curl
+  podman podman-compose bind9 bind9utils nginx ufw curl libnss3-tools
+if ! command -v mkcert &>/dev/null; then
+  sudo curl -fsSL "https://dl.filippo.io/mkcert/latest?for=linux/amd64" -o /usr/local/bin/mkcert
+  sudo chmod +x /usr/local/bin/mkcert
+fi
 
-echo "[2/8] Konfigurasi BIND9 DNS lokal ($ZONE -> $VM_IP)..."
+echo "[2/9] Konfigurasi BIND9 DNS lokal ($ZONE -> $VM_IP)..."
 sudo tee /etc/bind/named.conf.local > /dev/null <<EOF
 zone "$ZONE" {
     type master;
@@ -68,7 +77,7 @@ sudo named-checkzone "$ZONE" "/etc/bind/db.$ZONE"
 sudo systemctl enable --now named
 sudo systemctl restart named
 
-echo "[3/8] Menyiapkan direktori & file Podman Compose..."
+echo "[3/9] Menyiapkan direktori & file Podman Compose..."
 mkdir -p "$PROJECT_DIR"
 cd "$PROJECT_DIR"
 
@@ -169,10 +178,10 @@ volumes:
   nextcloud_data:
 EOF
 
-echo "[4/8] Menjalankan stack Podman..."
+echo "[4/9] Menjalankan stack Podman..."
 podman-compose up -d
 
-echo "[5/8] Menunggu container db & app siap..."
+echo "[5/9] Menunggu container db & app siap..."
 # 1) Tunggu MariaDB benar-benar menerima koneksi.
 for i in $(seq 1 60); do
   if podman-compose exec -T db mariadb-admin ping --silent >/dev/null 2>&1; then
@@ -194,7 +203,7 @@ done
 podman-compose exec -T -u www-data app test -f /var/www/html/occ \
   || { echo "ERROR: /var/www/html/occ belum ada, entrypoint app gagal. Cek: podman logs nextcloud-podman_app_1" >&2; exit 1; }
 
-echo "[6/8] Inisialisasi Nextcloud (occ)..."
+echo "[6/9] Inisialisasi Nextcloud (occ)..."
 # Idempoten: kalau sudah terpasang, lewati install.
 if podman-compose exec -T -u www-data app php occ status 2>/dev/null | grep -q "installed: true"; then
   echo "  Nextcloud sudah terpasang, melewati maintenance:install."
@@ -212,7 +221,7 @@ fi
 podman-compose exec -T -u www-data app php occ config:system:set trusted_domains 1 --value="$VM_IP"
 podman-compose exec -T -u www-data app php occ config:system:set trusted_domains 2 --value="$DOMAIN"
 
-echo "[7/8] Konfigurasi Nginx reverse proxy (HTTP port 80) & Firewall UFW..."
+echo "[7/9] Konfigurasi Nginx reverse proxy (HTTP port 80) & Firewall UFW..."
 sudo tee "/etc/nginx/sites-available/$DOMAIN.conf" > /dev/null <<EOF
 server {
     listen 80;
@@ -250,18 +259,114 @@ sudo ufw allow 443/tcp
 sudo ufw --force enable
 
 # -----------------------------------------------------------------------------
+# HTTPS: mkcert di VM (root CA dibuat di VM), vhost 443, occ https
+# Host tinggal impor root CA yang diterbitkan di sini (perintah dicetak di akhir).
+# -----------------------------------------------------------------------------
+echo "[8/9] Mengaktifkan HTTPS (mkcert di VM) untuk $DOMAIN..."
+# mkcert butuh HOME yang bertulis + trust store user; jalankan sebagai user ini
+# (bukan sudo) supaya rootCA.pem masuk ke trust store user dan tersimpan di $CA_DIR.
+if [[ "$(id -u)" -eq 0 ]]; then
+  echo "  PERINGATAN: script dijalankan sebagai root; root CA akan ada di /root/.local/share/mkcert." >&2
+  echo "  Disarankan jalankan sebagai user biasa (mis. ubuntu) agar konsisten." >&2
+fi
+mkcert -install
+
+sudo mkdir -p "$SSL_DIR"
+sudo chmod 700 "$SSL_DIR"
+# Generate cert untuk domain, wildcard zone, dan IP VM (san)
+mkcert -cert-file "/tmp/$DOMAIN.crt" -key-file "/tmp/$DOMAIN.key" \
+  "$DOMAIN" "*.$ZONE" "$VM_IP"
+sudo install -m 644 "/tmp/$DOMAIN.crt" "$SSL_DIR/$DOMAIN.crt"
+sudo install -m 600 "/tmp/$DOMAIN.key" "$SSL_DIR/$DOMAIN.key"
+sudo chown root:root "$SSL_DIR/$DOMAIN.crt" "$SSL_DIR/$DOMAIN.key"
+rm -f "/tmp/$DOMAIN.crt" "/tmp/$DOMAIN.key"
+
+# Vhost HTTPS: heredoc NGX tanpa kutip => variabel shell ($DOMAIN, $SSL_DIR) diekspansi,
+# sedangkan variabel nginx ditulis dengan \$ supaya jadi $host dsb.
+sudo tee "/etc/nginx/sites-available/$DOMAIN.conf" > /dev/null <<NGX
+server {
+    listen 80;
+    server_name $DOMAIN;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name $DOMAIN;
+
+    ssl_certificate     $SSL_DIR/$DOMAIN.crt;
+    ssl_certificate_key $SSL_DIR/$DOMAIN.key;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+
+    client_max_body_size 512M;
+    add_header Strict-Transport-Security "max-age=15552000; includeSubDomains" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }
+}
+NGX
+
+sudo ln -sf "/etc/nginx/sites-available/$DOMAIN.conf" "/etc/nginx/sites-enabled/"
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t
+sudo systemctl restart nginx
+
+cd "$PROJECT_DIR"
+podman-compose exec -T -u www-data app php occ config:system:set overwriteprotocol --value="https"
+podman-compose exec -T -u www-data app php occ config:system:set overwrite.cli.url --value="https://$DOMAIN"
+
+# -----------------------------------------------------------------------------
 # Helper CLI "nextcloud" (add user / add domain / list / del / status)
 # -----------------------------------------------------------------------------
-echo "[8/8] Memasang helper CLI 'nextcloud' di /usr/local/bin..."
+echo "[9/9] Memasang helper CLI 'nextcloud' di /usr/local/bin..."
 HELPER_SRC="$(dirname "$0")/nextcloud"
 if [[ -f "$HELPER_SRC" ]]; then
   sudo install -m 755 "$HELPER_SRC" /usr/local/bin/nextcloud
 else
-  # Dijalankan tanpa file pendamping (mis. script di-copy sendirian via scp):
-  # ambil dari embed base64 kalau ada, kalau tidak lewat --helper-url.
   echo "  PERINGATAN: file helper 'nextcloud' tidak ditemukan di sebelah script." >&2
   echo "  Copy manual: scp nextcloud ubuntu@<ip>:/tmp/ && sudo install -m 755 /tmp/nextcloud /usr/local/bin/nextcloud" >&2
 fi
-command -v nextcloud >/dev/null && echo "  'nextcloud help' tersedia untuk: add user, add domain, list, del, status"
+command -v nextcloud >/dev/null && echo "  'nextcloud help' tersedia untuk: add user, add group, add domain, list, del, status"
 
-echo "SELESAI! Lanjutkan jalankan 02-setup-host-ssl.sh dari host (Fedora) untuk mengaktifkan HTTPS."
+# -----------------------------------------------------------------------------
+# Info root CA untuk diimpor ke HOST (browser)
+# -----------------------------------------------------------------------------
+CA_FILE="$CA_DIR/rootCA.pem"
+echo
+echo "=============================================================="
+echo " SELESAI! Nextcloud HTTPS aktif."
+echo
+echo "  URL     : https://$DOMAIN"
+echo "  Admin   : $NC_ADMIN / $NC_ADMIN_PASS"
+echo
+echo "  Sertifikat dibuat oleh root CA mkcert DI VM ini."
+echo "  Agar browser di HOST memercayainya, impor root CA ini ke host:"
+if [[ -f "$CA_FILE" ]]; then
+  echo "    $CA_FILE"
+  echo
+  echo "  Contoh dari host:"
+  echo "    scp $(id -un)@$VM_IP:$CA_FILE ~/nextcloud-rootCA.pem"
+  echo "    # Fedora: sudo trust anchor ~/nextcloud-rootCA.pem   (atau: certutil -A -n nextcloud -t CT,C,C -i ~/nextcloud-rootCA.pem -d sql:\$HOME/.pki/nssdb)"
+  echo "    # Debian/Ubuntu: sudo cp ~/nextcloud-rootCA.pem /usr/local/share/ca-certificates/nextcloud-rootCA.crt && sudo update-ca-certificates"
+  echo
+  echo "  Untuk browser berbasis NSS (Firefox/Chrome): mkcert -install di host,"
+  echo "  atau impor manual file di atas lewat setelan sertifikat browser."
+else
+  echo "    (rootCA.pem tidak ditemukan di $CA_FILE; cari di ~/.local/share/mkcert)"
+fi
+echo
+echo "  Cek cepat dari VM: curl -I https://$DOMAIN"
+echo "=============================================================="
