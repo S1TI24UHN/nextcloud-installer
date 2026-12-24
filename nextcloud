@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# =============================================================================
+# nextcloud — helper CLI untuk Nextcloud di VM (podman-compose stack)
+#
+# Pemakaian:
+#   nextcloud add user [username]     Tambah user Nextcloud (dialog interaktif)
+#   nextcloud add domain [domain]     Tambah trusted domain/URL
+#   nextcloud list users              Daftar user
+#   nextcloud list domains            Daftar trusted domain
+#   nextcloud del user <username>     Hapus user
+#   nextcloud del domain <domain>     Hapus trusted domain
+#   nextcloud status                  Status Nextcloud
+#   nextcloud help
+#
+# Semua perintah bisa non-interaktif lewat flag, contoh:
+#   nextcloud add user --user budi --name "Budi" --email b@x.id --password R4has! --group admin
+# =============================================================================
+set -euo pipefail
+
+# -------------------------
+# Konfigurasi
+# -------------------------
+PROJECT_DIR="${NEXTCLOUD_DIR:-$HOME/nextcloud-podman}"
+APP_CONTAINER="${NEXTCLOUD_APP_CONTAINER:-nextcloud-podman_app_1}"
+OCC_USER="www-data"
+
+# -------------------------
+# Util
+# -------------------------
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+need_stack() {
+  command -v podman >/dev/null || die "podman tidak ditemukan"
+  [[ -f "$PROJECT_DIR/compose.yaml" ]] || die "compose.yaml tidak ada di $PROJECT_DIR (set NEXTCLOUD_DIR=...)"
+  podman container exists "$APP_CONTAINER" \
+    || die "container $APP_CONTAINER tidak ada. Jalankan: cd $PROJECT_DIR && podman-compose up -d"
+  podman container inspect -f '{{.State.Running}}' "$APP_CONTAINER" 2>/dev/null | grep -q true \
+    || die "container $APP_CONTAINER tidak running"
+}
+
+occ() { podman exec -u "$OCC_USER" "$APP_CONTAINER" php occ "$@"; }
+
+# Dialog: whiptail kalau tersedia & TTY interaktif, kalau tidak pakai prompt teks.
+have_tui() { [[ -t 0 && -t 1 ]] && command -v whiptail >/dev/null 2>&1; }
+
+show_help() {
+  # Baris 5..16 = blok komentar "Pemakaian" di header file ini.
+  awk 'NR>=5 && NR<=16 { sub(/^# ?/,""); print }' "$0"
+}
+
+# Baca satu input. Hasil ditulis ke variabel global ASK_RESULT (bukan stdout),
+# supaya aman dipakai di dalam $( ) maupun whiptail TUI.
+# Args: <judul> <label> [default] [--password]
+ASK_RESULT=""
+ask() {
+  local title="$1" label="$2" default="${3:-}" opts="${4:-}"
+  ASK_RESULT=""
+  if have_tui; then
+    if [[ "$opts" == *"--password"* ]]; then
+      ASK_RESULT="$(whiptail --title "$title" --passwordbox "$label" 10 60 "$default" 3>&1 1>&2 2>&3)" || return 1
+    else
+      ASK_RESULT="$(whiptail --title "$title" --inputbox "$label" 10 60 "$default" 3>&1 1>&2 2>&3)" || return 1
+    fi
+  else
+    printf '%s: ' "$label" >&2
+    IFS= read -r ASK_RESULT || true
+  fi
+  return 0
+}
+
+# Ya/tidak. Args: <judul> <pesan> [default yes|no]
+yesno() {
+  local title="$1" msg="$2" def="${3:-no}"
+  if have_tui; then
+    local flag=""
+    [[ "$def" == "yes" ]] && flag="--defaultno"  # defaultno = fokus awal di No; balikkan
+    if [[ "$def" == "yes" ]]; then
+      whiptail --title "$title" --yesno "$msg" 10 60 3>&1 1>&2 2>&3
+    else
+      whiptail --title "$title" --defaultno --yesno "$msg" 10 60 3>&1 1>&2 2>&3
+    fi
+  else
+    local ans
+    printf '%s [%s]: ' "$msg" "$def"
+    read -r ans
+    ans="${ans:-$def}"
+    [[ "$ans" == y || "$ans" == Y || "$ans" == yes ]]
+  fi
+}
+
+# Tampilkan pesan. Args: <judul> <pesan>
+info() {
+  local title="$1" msg="$2"
+  if have_tui; then whiptail --title "$title" --msgbox "$msg" 15 70 || true
+  else echo "== $title ==="; echo "$msg"; fi
+}
+
+# -------------------------
+# help per subcommand
+# -------------------------
+help_add_user() {
+  cat <<'H'
+nextcloud add user — tambah user Nextcloud
+
+Pemakaian:
+  nextcloud add user                    (dialog interaktif)
+  nextcloud add user <username>
+  nextcloud add user --user budi --name "Budi" --email b@x.id \
+                     --password 'Rahasia123' --group admin --quota 5G
+
+Opsi:
+  --user <username>    username (huruf kecil/angka/dot/strip)
+  --name <nama>        display name
+  --email <email>      email (opsional)
+  --password <pass>    password (min 8 karakter)
+  --group <grup>       grup, mis. admin (opsional)
+  --quota <kuota>      5G / 500M / unlimited (default unlimited)
+  -h, --help           tampilkan bantuan ini
+H
+}
+
+help_add_domain() {
+  cat <<'H'
+nextcloud add domain — tambah trusted domain/URL
+
+Pemakaian:
+  nextcloud add domain                  (dialog interaktif)
+  nextcloud add domain cloud.gns3.lab
+  nextcloud add domain --domain https://cloud.gns3.lab
+
+Catatan: skema http(s):// dan path dibuang otomatis; yang disimpan host[:port].
+Opsi:
+  --domain, --url <domain>   domain / URL yang ditambahkan
+  -h, --help                 tampilkan bantuan ini
+H
+}
+
+# -------------------------
+# add user
+# -------------------------
+cmd_add_user() {
+  local nc_user="" nc_name="" nc_email="" nc_pass="" nc_group="" nc_quota=""
+  local arg_user=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --user)     nc_user="$2"; shift 2 ;;
+      --name)     nc_name="$2"; shift 2 ;;
+      --email)    nc_email="$2"; shift 2 ;;
+      --password) nc_pass="$2"; shift 2 ;;
+      --group)    nc_group="$2"; shift 2 ;;
+      --quota)    nc_quota="$2"; shift 2 ;;
+      -h|--help)  help_add_user; exit 0 ;;
+      -*)         die "opsi tidak dikenal: $1" ;;
+      *)          [[ -z "$arg_user" ]] && arg_user="$1" || die "argumen berlebih: $1"; shift ;;
+    esac
+  done
+  nc_user="${nc_user:-$arg_user}"
+
+  need_stack
+
+  # Dialog interaktif kalau belum lengkap
+  if [[ -z "$nc_user" ]]; then
+    ask "Tambah User" "Username (huruf kecil/angka/dot/strip):" || die "dibatalkan"
+    nc_user="$ASK_RESULT"
+  fi
+  [[ -n "$nc_user" ]] || die "username tidak boleh kosong"
+  [[ "$nc_user" =~ ^[a-z0-9._-]+$ ]] || die "username invalid: $nc_user (pakai huruf kecil/angka/dot/strip)"
+
+  # cek sudah ada
+  if occ user:info "$nc_user" >/dev/null 2>&1; then
+    die "user '$nc_user' sudah ada. Pakai 'nextcloud list users' untuk melihat daftar."
+  fi
+
+  if [[ -z "$nc_name" ]]; then
+    ask "Tambah User" "Nama lengkap:" "$nc_user" || die "dibatalkan"
+    nc_name="$ASK_RESULT"
+  fi
+  if [[ -z "$nc_email" ]]; then
+    ask "Tambah User" "Email (opsional, kosongkan bila tidak):" || die "dibatalkan"
+    nc_email="$ASK_RESULT"
+  fi
+  if [[ -z "$nc_pass" ]]; then
+    while :; do
+      ask "Tambah User" "Password (min 8 karakter):" "" --password || die "dibatalkan"
+      nc_pass="$ASK_RESULT"
+      ask "Tambah User" "Ulangi password:" "" --password || die "dibatalkan"
+      local c="$ASK_RESULT"
+      [[ "$nc_pass" == "$c" ]] && break
+      info "Tambah User" "Password tidak sama. Coba lagi." 2>/dev/null || true
+      nc_pass=""
+    done
+    [[ ${#nc_pass} -ge 8 ]] || die "password minimal 8 karakter"
+  fi
+
+  if [[ -z "$nc_group" ]] && have_tui; then
+    nc_group="$(whiptail --title "Tambah User" --menu "Grup pengguna:" 15 60 5 \
+      "" "tanpa grup (user biasa)" \
+      "admin" "grup admin" 3>&1 1>&2 2>&3)" || nc_group=""
+  fi
+  if [[ -z "$nc_quota" ]]; then
+    ask "Tambah User" "Kuota storage (contoh 5G / 500M / unlimited):" "unlimited" || true
+    nc_quota="${ASK_RESULT:-unlimited}"
+  fi
+
+  # konfirmasi
+  local summary
+  summary="Username : $nc_user
+Nama       : $nc_name
+Email      : ${nc_email:-<kosong>}
+Grup       : ${nc_group:-<tanpa grup>}
+Kuota      : ${nc_quota:-unlimited}
+
+Lanjut buat user ini?"
+  yesno "Konfirmasi" "$summary" "yes" || { echo "Dibatalkan."; exit 0; }
+
+  echo ">> Membuat user '$nc_user'..."
+  local oc_args=("user:add" --password-from-env --display-name "$nc_name")
+  [[ -n "$nc_email" ]] && oc_args+=(--email "$nc_email")
+  [[ -n "$nc_group" ]] && oc_args+=(--group "$nc_group")
+
+  # Pakai password dari env supaya tidak tampil di process list / args
+  if ! podman exec -i -u "$OCC_USER" -e OC_PASS="$nc_pass" "$APP_CONTAINER" \
+       php occ "${oc_args[@]}" "$nc_user" 2>&1; then
+    die "gagal membuat user '$nc_user'"
+  fi
+
+  # Kuota diset terpisah (occ user:add di NC >= 35 tidak punya --quota)
+  if [[ -n "$nc_quota" && "$nc_quota" != "unlimited" ]]; then
+    occ user:setting "$nc_user" files quota "$nc_quota" >/dev/null 2>&1 \
+      && echo ">> Kuota diset ke $nc_quota" || echo "!! Gagal set kuota (lanjut)"
+  fi
+
+  echo
+  echo "SELESAI: user '$nc_user' dibuat."
+  echo "  Login di: https://${NEXTCLOUD_DOMAIN:-cloud.gns3.lab}"
+}
+
+# -------------------------
+# add domain
+# -------------------------
+cmd_add_domain() {
+  local nc_domain=""
+  local arg_domain=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --domain)  nc_domain="$2"; shift 2 ;;
+      --url)     nc_domain="$2"; shift 2 ;;
+      -h|--help) help_add_domain; exit 0 ;;
+      -*)        die "opsi tidak dikenal: $1" ;;
+      *)        [[ -z "$arg_domain" ]] && arg_domain="$1" || die "argumen berlebih: $1"; shift ;;
+    esac
+  done
+  nc_domain="${nc_domain:-$arg_domain}"
+
+  need_stack
+
+  if [[ -z "$nc_domain" ]]; then
+    ask "Tambah Domain Terpercaya" "Domain / URL (contoh: cloud.gns3.lab atau 192.168.100.75):" || die "dibatalkan"
+    nc_domain="$ASK_RESULT"
+  fi
+  [[ -n "$nc_domain" ]] || die "domain tidak boleh kosong"
+  # rapikan: buang skema & path, ambil host[:port] saja
+  nc_domain="${nc_domain#http://}"
+  nc_domain="${nc_domain#https://}"
+  nc_domain="${nc_domain%%/*}"
+
+  # Cek sudah ada (occ config:system:get trusted_domains mengembalikan multi-line)
+  if occ config:system:get trusted_domains 2>/dev/null | grep -Fxq "$nc_domain"; then
+    die "domain '$nc_domain' sudah ada di trusted_domains."
+  fi
+
+  # Cari index berikutnya
+  local last
+  last="$(occ config:system:get trusted_domains 2>/dev/null | wc -l | tr -d ' ')"
+  # trusted_domains index dimulai 0 (localhost default) -> kalau 3 entri, index baru = 3
+  local idx="$last"
+
+  yesno "Konfirmasi" "Tambah trusted domain:
+  $nc_domain
+
+(pada index $idx)
+Lanjut?" "yes" || { echo "Dibatalkan."; exit 0; }
+
+  occ config:system:set trusted_domains "$idx" --value="$nc_domain"
+  echo "SELESAI: trusted domain '$nc_domain' ditambahkan (index $idx)."
+  echo "-- Daftar sekarang:"
+  occ config:system:get trusted_domains
+}
+
+# -------------------------
+# list / del / status
+# -------------------------
+cmd_list_users() {
+  need_stack
+  echo "== Users =="
+  occ user:list 2>/dev/null || occ user:report
+}
+
+cmd_list_domains() {
+  need_stack
+  echo "== Trusted domains (index: value) =="
+  occ config:system:get trusted_domains
+}
+
+cmd_del_user() {
+  local u="${1:-}"
+  need_stack
+  if [[ -z "$u" ]]; then
+    ask "Hapus User" "Username yang mau dihapus:" || die "dibatalkan"
+    u="$ASK_RESULT"
+  fi
+  [[ -n "$u" ]] || die "username kosong"
+  yesno "Konfirmasi" "Hapus user '$u' beserta datanya?" "no" || { echo "Dibatalkan."; exit 0; }
+  occ user:delete "$u"
+  echo "SELESAI: user '$u' dihapus."
+}
+
+cmd_del_domain() {
+  local d="${1:-}"
+  need_stack
+  local current idx
+  current="$(occ config:system:get trusted_domains 2>/dev/null || true)"
+  if [[ -z "$d" ]]; then
+    ask "Hapus Domain" "Domain terpercaya yang mau dihapus:" || die "dibatalkan"
+    d="$ASK_RESULT"
+  fi
+  [[ -n "$d" ]] || die "domain kosong"
+
+  idx="$(printf '%s\n' "$current" | grep -Fxn "$d" | head -1 | cut -d: -f1)"
+  [[ -n "$idx" ]] || die "domain '$d' tidak ada di trusted_domains"
+  idx=$((idx-1))
+
+  yesno "Konfirmasi" "Hapus trusted domain '$d' (index $idx)?" "no" || { echo "Dibatalkan."; exit 0; }
+  occ config:system:delete trusted_domains "$idx"
+  echo "SELESAI: '$d' dihapus. Sisa:"
+  occ config:system:get trusted_domains
+}
+
+cmd_status() {
+  need_stack
+  occ status
+  echo "-- trusted_domains:"
+  occ config:system:get trusted_domains
+}
+
+# -------------------------
+# main
+# -------------------------
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    add)
+      local sub="${1:-}"; shift || true
+      case "$sub" in
+        -h|--help|"")       show_help; exit 0 ;;
+        user|users|u)       cmd_add_user "$@" ;;
+        domain|domains|url) cmd_add_domain "$@" ;;
+        *) die "gunakan: nextcloud add user|domain" ;;
+      esac ;;
+    list|ls)
+      local sub="${1:-users}"; shift || true
+      case "$sub" in
+        -h|--help)          show_help; exit 0 ;;
+        user|users|u)       cmd_list_users ;;
+        domain|domains|url) cmd_list_domains ;;
+        *) die "gunakan: nextcloud list users|domains" ;;
+      esac ;;
+    del|delete|rm)
+      local sub="${1:-}"; shift || true
+      case "$sub" in
+        -h|--help|"")       show_help; exit 0 ;;
+        user|users|u)       cmd_del_user "$@" ;;
+        domain|domains|url) cmd_del_domain "$@" ;;
+        *) die "gunakan: nextcloud del user|domain" ;;
+      esac ;;
+    status) cmd_status ;;
+    help|-h|--help) show_help ;;
+    *) show_help; exit 1 ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,11 @@
+# Lokal
+*.log
+*.crt
+*.key
+gns3-ssl/
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
