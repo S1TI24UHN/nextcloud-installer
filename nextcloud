@@ -4,11 +4,16 @@
 #
 # Pemakaian:
 #   nextcloud add user [username]     Tambah user Nextcloud (dialog interaktif)
+#   nextcloud add group [nama]        Tambah grup
 #   nextcloud add domain [domain]     Tambah trusted domain/URL
 #   nextcloud list users              Daftar user
+#   nextcloud list groups             Daftar grup (+ jumlah anggota)
 #   nextcloud list domains            Daftar trusted domain
 #   nextcloud del user <username>     Hapus user
+#   nextcloud del group <nama>        Hapus grup
 #   nextcloud del domain <domain>     Hapus trusted domain
+#   nextcloud group adduser <user> <grup>     Masukkan user ke grup
+#   nextcloud group removeuser <user> <grup>  Keluarkan user dari grup
 #   nextcloud status                  Status Nextcloud
 #   nextcloud help
 #
@@ -44,8 +49,8 @@ occ() { podman exec -u "$OCC_USER" "$APP_CONTAINER" php occ "$@"; }
 have_tui() { [[ -t 0 && -t 1 ]] && command -v whiptail >/dev/null 2>&1; }
 
 show_help() {
-  # Baris 5..16 = blok komentar "Pemakaian" di header file ini.
-  awk 'NR>=5 && NR<=16 { sub(/^# ?/,""); print }' "$0"
+  # Baris 5..21 = blok komentar "Pemakaian" di header file ini.
+  awk 'NR>=5 && NR<=21 { sub(/^# ?/,""); print }' "$0"
 }
 
 # Baca satu input. Hasil ditulis ke variabel global ASK_RESULT (bukan stdout),
@@ -346,6 +351,217 @@ cmd_status() {
 }
 
 # -------------------------
+# group CRUD
+# -------------------------
+# Daftar nama grup saja (satu per baris).
+# Output occ group:list berbentuk YAML (dengan indentasi):
+#   - admin:
+#       - admin
+#       - budi
+#   - devops:
+# Nama grup = baris "- <nama>:" dengan indentasi paling dangkal (2 spasi).
+groups_raw() {
+  occ group:list 2>/dev/null | sed -n 's/^ *- \(.*\):$/\1/p'
+}
+
+# Anggota sebuah grup (satu per baris)
+group_members() {
+  occ group:list 2>/dev/null | awk -v g="$1" '
+    /^ *- .*:$/ { line = $0; sub(/^ *- /, "", line); sub(/:$/, "", line); cur = line; next }
+    cur == g && /^ +- / { line = $0; sub(/^ +- /, "", line); print line }
+  '
+}
+
+# Tampilkan grup beserta anggota
+cmd_list_groups() {
+  need_stack
+  echo "== Groups =="
+  local g
+  while IFS= read -r g; do
+    [[ -n "$g" ]] || continue
+    local members
+    members="$(group_members "$g" | tr '\n' ' ' | sed 's/ *$//')"
+    printf '  - %s%s\n' "$g" "${members:+ — $members}"
+  done < <(groups_raw)
+}
+
+cmd_add_group() {
+  local g=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --group|-g) g="$2"; shift 2 ;;
+      -h|--help)  help_add_group; exit 0 ;;
+      -*)         die "opsi tidak dikenal: $1" ;;
+      *)          [[ -z "$g" ]] && g="$1" || die "argumen berlebih: $1"; shift ;;
+    esac
+  done
+
+  need_stack
+
+  if [[ -z "$g" ]]; then
+    ask "Tambah Grup" "Nama grup (huruf kecil/angka/strip):" || die "dibatalkan"
+    g="$ASK_RESULT"
+  fi
+  [[ -n "$g" ]] || die "nama grup tidak boleh kosong"
+  [[ "$g" =~ ^[a-zA-Z0-9._-]+$ ]] || die "nama grup invalid: $g"
+
+  if groups_raw | grep -Fxq "$g"; then
+    die "grup '$g' sudah ada. Pakai 'nextcloud list groups' untuk melihat daftar."
+  fi
+
+  yesno "Konfirmasi" "Tambah grup:
+  $g
+Lanjut?" "yes" || { echo "Dibatalkan."; exit 0; }
+
+  occ group:add "$g"
+  echo "SELESAI: grup '$g' dibuat."
+}
+
+cmd_del_group() {
+  local g=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --group|-g) g="$2"; shift 2 ;;
+      -h|--help)  help_del_group; exit 0 ;;
+      -*)         die "opsi tidak dikenal: $1" ;;
+      *)          [[ -z "$g" ]] && g="$1" || die "argumen berlebih: $1"; shift ;;
+    esac
+  done
+
+  need_stack
+
+  if [[ -z "$g" ]]; then
+    ask "Hapus Grup" "Nama grup yang mau dihapus:" || die "dibatalkan"
+    g="$ASK_RESULT"
+  fi
+  [[ -n "$g" ]] || die "nama grup kosong"
+
+  groups_raw | grep -Fxq "$g" || die "grup '$g' tidak ada"
+
+  yesno "Konfirmasi" "Hapus grup '$g'?" "no" || { echo "Dibatalkan."; exit 0; }
+
+  occ group:delete "$g"
+  echo "SELESAI: grup '$g' dihapus."
+}
+
+# Tambah user ke grup. Args: <user> <group> (boleh via --user/--group)
+cmd_group_adduser() {
+  local u="" g=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --user)     u="$2"; shift 2 ;;
+      --group|-g) g="$2"; shift 2 ;;
+      -h|--help)  help_group_adduser; exit 0 ;;
+      -*)         die "opsi tidak dikenal: $1" ;;
+      *)          if [[ -z "$u" ]]; then u="$1"; elif [[ -z "$g" ]]; then g="$1"; else die "argumen berlebih: $1"; fi; shift ;;
+    esac
+  done
+
+  need_stack
+
+  if [[ -z "$u" ]]; then
+    ask "Tambah User ke Grup" "Username:" || die "dibatalkan"
+    u="$ASK_RESULT"
+  fi
+  if [[ -z "$g" ]]; then
+    # pilih dari daftar grup yang ada
+    local opts=()
+    while IFS= read -r x; do [[ -n "$x" ]] && opts+=("$x" ""); done < <(groups_raw)
+    if have_tui && [[ ${#opts[@]} -gt 0 ]]; then
+      g="$(whiptail --title "Tambah User ke Grup" --menu "Pilih grup untuk '$u':" 18 60 8 \
+        "${opts[@]}" 3>&1 1>&2 2>&3)" || die "dibatalkan"
+    else
+      ask "Tambah User ke Grup" "Nama grup:" || die "dibatalkan"
+      g="$ASK_RESULT"
+    fi
+  fi
+  [[ -n "$u" && -n "$g" ]] || die "user dan grup harus diisi"
+
+  occ user:info "$u" >/dev/null 2>&1 || die "user '$u' tidak ada"
+  groups_raw | grep -Fxq "$g" || die "grup '$g' tidak ada"
+
+  occ group:adduser "$g" "$u"
+  echo "SELESAI: '$u' ditambahkan ke grup '$g'."
+}
+
+# Hapus user dari grup
+cmd_group_removeuser() {
+  local u="" g=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --user)     u="$2"; shift 2 ;;
+      --group|-g) g="$2"; shift 2 ;;
+      -h|--help)  help_group_removeuser; exit 0 ;;
+      -*)         die "opsi tidak dikenal: $1" ;;
+      *)          if [[ -z "$u" ]]; then u="$1"; elif [[ -z "$g" ]]; then g="$1"; else die "argumen berlebih: $1"; fi; shift ;;
+    esac
+  done
+
+  need_stack
+
+  if [[ -z "$u" ]]; then
+    ask "Hapus User dari Grup" "Username:" || die "dibatalkan"
+    u="$ASK_RESULT"
+  fi
+  if [[ -z "$g" ]]; then
+    ask "Hapus User dari Grup" "Nama grup:" || die "dibatalkan"
+    g="$ASK_RESULT"
+  fi
+  [[ -n "$u" && -n "$g" ]] || die "user dan grup harus diisi"
+
+  groups_raw | grep -Fxq "$g" || die "grup '$g' tidak ada"
+
+  yesno "Konfirmasi" "Keluarkan '$u' dari grup '$g'?" "no" || { echo "Dibatalkan."; exit 0; }
+  occ group:removeuser "$g" "$u"
+  echo "SELESAI: '$u' dikeluarkan dari grup '$g'."
+}
+
+# -------------------------
+# help per subcommand (group)
+# -------------------------
+help_add_group() {
+  cat <<'H'
+nextcloud add group — buat grup baru
+
+Pemakaian:
+  nextcloud add group                (dialog interaktif)
+  nextcloud add group devops
+  nextcloud add group --group devops
+H
+}
+
+help_del_group() {
+  cat <<'H'
+nextcloud del group — hapus grup
+
+Pemakaian:
+  nextcloud del group devops
+  nextcloud del group --group devops
+H
+}
+
+help_group_adduser() {
+  cat <<'H'
+nextcloud group adduser — masukkan user ke grup
+
+Pemakaian:
+  nextcloud group adduser <username> <group>
+  nextcloud group adduser --user budi --group admin
+  nextcloud group adduser budi        (pilih grup lewat menu)
+H
+}
+
+help_group_removeuser() {
+  cat <<'H'
+nextcloud group removeuser — keluarkan user dari grup
+
+Pemakaian:
+  nextcloud group removeuser <username> <group>
+  nextcloud group removeuser --user budi --group admin
+H
+}
+
+# -------------------------
 # main
 # -------------------------
 main() {
@@ -356,24 +572,38 @@ main() {
       case "$sub" in
         -h|--help|"")       show_help; exit 0 ;;
         user|users|u)       cmd_add_user "$@" ;;
+        group|groups|g)     cmd_add_group "$@" ;;
         domain|domains|url) cmd_add_domain "$@" ;;
-        *) die "gunakan: nextcloud add user|domain" ;;
+        *) die "gunakan: nextcloud add user|group|domain" ;;
       esac ;;
     list|ls)
       local sub="${1:-users}"; shift || true
       case "$sub" in
         -h|--help)          show_help; exit 0 ;;
         user|users|u)       cmd_list_users ;;
+        group|groups|g)     cmd_list_groups ;;
         domain|domains|url) cmd_list_domains ;;
-        *) die "gunakan: nextcloud list users|domains" ;;
+        *) die "gunakan: nextcloud list users|groups|domains" ;;
       esac ;;
     del|delete|rm)
       local sub="${1:-}"; shift || true
       case "$sub" in
         -h|--help|"")       show_help; exit 0 ;;
         user|users|u)       cmd_del_user "$@" ;;
+        group|groups|g)     cmd_del_group "$@" ;;
         domain|domains|url) cmd_del_domain "$@" ;;
-        *) die "gunakan: nextcloud del user|domain" ;;
+        *) die "gunakan: nextcloud del user|group|domain" ;;
+      esac ;;
+    group|groups|g)
+      local sub="${1:-}"; shift || true
+      case "$sub" in
+        -h|--help|"")        show_help; exit 0 ;;
+        adduser|add-user)    cmd_group_adduser "$@" ;;
+        removeuser|remove-user|rmuser) cmd_group_removeuser "$@" ;;
+        list|ls)             cmd_list_groups ;;
+        add)                 cmd_add_group "$@" ;;
+        del|delete|rm)       cmd_del_group "$@" ;;
+        *) die "gunakan: nextcloud group adduser|removeuser|list|add|del" ;;
       esac ;;
     status) cmd_status ;;
     help|-h|--help) show_help ;;

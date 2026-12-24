@@ -37,11 +37,16 @@ Setelah selesai:
 
 ```bash
 nextcloud add user            # dialog interaktif: username, nama, email, password, grup, kuota
+nextcloud add group           # dialog tambah grup
 nextcloud add domain          # dialog tambah trusted domain/URL
 nextcloud list users
+nextcloud list groups         # daftar grup + anggota
 nextcloud list domains
 nextcloud del user <username>
+nextcloud del group <nama>
 nextcloud del domain <domain>
+nextcloud group adduser <user> <grup>
+nextcloud group removeuser <user> <grup>
 nextcloud status
 nextcloud help
 ```
@@ -51,6 +56,8 @@ Non-interaktif lewat flag:
 ```bash
 nextcloud add user --user andi --name "Andi" --email andi@gns3.lab \
   --password 'Rahasia123' --group admin --quota 2G
+nextcloud add group devops
+nextcloud group adduser andi devops
 nextcloud add domain https://drive.gns3.lab
 ```
 
