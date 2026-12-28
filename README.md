@@ -83,7 +83,7 @@ bash 01-setup-server.sh
 | Langkah | Aksi |
 |---|---|
 | `[1/11]` | `apt install podman podman-compose bind9 bind9utils nginx ufw curl libnss3-tools fail2ban` + unduh `mkcert` |
-| `[2/11]` | BIND9: zone `gns3.lab` (`ns1.gns3.lab`, `cloud.gns3.lab` → IP VM) + restart `named` |
+| `[2/11]` | BIND9: zone `gns3.lab` (apex + `ns1` + `cloud` → IP VM), restart `named`, arahkan `systemd-resolved` untuk `~gns3.lab` ke `127.0.0.1`, lalu verifikasi resolusi `gns3.lab`/`cloud.gns3.lab` |
 | `[3/11]` | Buat `~/nextcloud-podman/{nginx.conf,compose.yaml}` (db, redis, app, web, cron) |
 | `[4/11]` | `podman-compose up -d` |
 | `[5/11]` | Tunggu `db` menerima koneksi + `/var/www/html/occ` muncul |

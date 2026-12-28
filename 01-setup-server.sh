@@ -74,6 +74,7 @@ sudo tee "/etc/bind/db.$ZONE" > /dev/null <<EOF
                          604800 )       ; Negative Cache TTL
 ;
 @       IN      NS      ns1.$ZONE.
+@       IN      A       $VM_IP
 ns1     IN      A       $VM_IP
 cloud   IN      A       $VM_IP
 EOF
@@ -84,6 +85,28 @@ sudo named-checkconf
 sudo named-checkzone "$ZONE" "/etc/bind/db.$ZONE"
 sudo systemctl enable --now named
 sudo systemctl restart named
+
+# Arahkan systemd-resolved (stub 127.0.0.53) ke BIND9 lokal untuk zona $ZONE,
+# supaya `nslookup cloud.$ZONE` dari VM sendiri tidak NXDOMAIN.
+if command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved; then
+  sudo mkdir -p /etc/systemd/resolved.conf.d
+  sudo tee "/etc/systemd/resolved.conf.d/local-$ZONE.conf" >/dev/null <<EOF
+[Resolve]
+DNS=127.0.0.1
+Domains=~$ZONE
+EOF
+  sudo systemctl restart systemd-resolved
+  resolvectl flush-caches >/dev/null 2>&1 || true
+  echo "  systemd-resolved diarahkan: *.$ZONE -> 127.0.0.1 (BIND9)"
+fi
+
+# Verifikasi resolusi DNS lokal (apex $ZONE + cloud.$ZONE)
+if getent hosts "$ZONE" >/dev/null 2>&1 && getent hosts "cloud.$ZONE" >/dev/null 2>&1; then
+  echo "  DNS lokal OK: $ZONE -> $(getent hosts "$ZONE" | awk '{print $1}' | head -1), cloud.$ZONE -> $(getent hosts "cloud.$ZONE" | awk '{print $1}' | head -1)"
+else
+  echo "  PERINGATAN: $ZONE / cloud.$ZONE belum teresolusi dari VM." >&2
+  echo "  Cek: resolvectl status ; nslookup cloud.$ZONE 127.0.0.1 ; sudo named-checkzone $ZONE /etc/bind/db.$ZONE" >&2
+fi
 
 echo "[3/11] Menyiapkan direktori & file Podman Compose..."
 mkdir -p "$PROJECT_DIR"
