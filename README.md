@@ -143,7 +143,15 @@ dan `curl` di host memercayainya, root CA itu perlu diimpor sekali ke host:
 
 ```bash
 cd NextCloud/
-SSH_KEY=~/.ssh/lab_gns3 VM_IP=192.168.100.75 ./02-import-ca.sh
+./02-import-ca.sh
+```
+
+`VM_IP` dideteksi otomatis dari DNS (`cloud.gns3.lab` / `gns3.lab`), lalu alias SSH
+yang cocok di `~/.ssh/config` ikut dipakai otomatis. Override manual bila perlu:
+
+```bash
+VM_IP=192.168.100.188 SSH_HOST=ubuntu ./02-import-ca.sh
+SSH_KEY=~/.ssh/lab_gns3 VM_IP=192.168.100.188 ./02-import-ca.sh
 ```
 
 | Langkah | Aksi |
