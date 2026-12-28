@@ -117,7 +117,7 @@ Opsi:
   --user <username>    username (huruf kecil/angka/dot/strip)
   --name <nama>        display name
   --email <email>      email (opsional)
-  --password <pass>    password (min 8 karakter)
+  --password <pass>    password (min 12 karakter)
   --group <grup>       grup, mis. admin (opsional)
   --quota <kuota>      5G / 500M / unlimited (default unlimited)
   -h, --help           tampilkan bantuan ini
@@ -191,7 +191,7 @@ cmd_add_user() {
   fi
   if [[ -z "$nc_pass" ]]; then
     while :; do
-      ask "Tambah User" "Password (min 8 karakter):" "" --password || die "dibatalkan"
+      ask "Tambah User" "Password (min 12 karakter):" "" --password || die "dibatalkan"
       nc_pass="$ASK_RESULT"
       ask "Tambah User" "Ulangi password:" "" --password || die "dibatalkan"
       local c="$ASK_RESULT"
@@ -199,8 +199,8 @@ cmd_add_user() {
       info "Tambah User" "Password tidak sama. Coba lagi." 2>/dev/null || true
       nc_pass=""
     done
-    [[ ${#nc_pass} -ge 8 ]] || die "password minimal 8 karakter"
   fi
+  [[ ${#nc_pass} -ge 12 ]] || die "password minimal 12 karakter (password policy)"
 
   if [[ -z "$nc_group" ]] && have_tui; then
     nc_group="$(whiptail --title "Tambah User" --menu "Grup pengguna:" 15 60 5 \

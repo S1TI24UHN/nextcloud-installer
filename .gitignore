@@ -9,3 +9,5 @@ gns3-ssl/
 *.swp
 .idea/
 .vscode/
+
+*.pdf

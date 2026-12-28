@@ -22,7 +22,7 @@ di VM, termasuk HTTPS** (mkcert dibuat di VM). Host cuma perlu impor root CA-nya
 |---|---|---|
 | `01-setup-server.sh` | **di dalam VM Ubuntu** | Podman, BIND9, Nginx HTTP, stack Nextcloud, UFW, **HTTPS via mkcert**, CLI `nextcloud` |
 | `02-import-ca.sh` | **di host** (opsional) | Ambil `rootCA.pem` dari VM → impor ke trust store host |
-| `nextcloud` | di VM (`/usr/local/bin/nextcloud`) | CLI manajemen user, group, trusted domain |
+| `nextcloud` | sumber helper (disematkan ke `01-setup-server.sh`) | CLI manajemen user, group, trusted domain — terpasang di VM sebagai `/usr/local/bin/nextcloud` |
 
 ---
 
@@ -54,39 +54,50 @@ Di **VM**:
 ```bash
 cd NextCloud/
 
-# 1) kirim script + helper ke VM
-scp 01-setup-server.sh nextcloud ubuntu@192.168.100.75:/tmp/
+# 1) kirim script installer ke VM (helper `nextcloud` sudah disematkan di dalamnya)
+scp 01-setup-server.sh ubuntu@192.168.100.75:/tmp/
 
 # 2) jalankan di VM (lewat ssh)
 ssh ubuntu@192.168.100.75 'bash /tmp/01-setup-server.sh'
 ```
 
-> Kalau `nextcloud` (helper) lupa dikirim, script tetap jalan tapi helper tidak
-> terpasang. Kirim manual:
-> `scp nextcloud ubuntu@192.168.100.75:/tmp/ && ssh ubuntu@192.168.100.75 'sudo install -m 755 /tmp/nextcloud /usr/local/bin/nextcloud'`
+Setelah script selesai, helper CLI langsung tersedia di VM: login ke VM lalu
+jalankan `nextcloud help` (terpasang di `/usr/local/bin/nextcloud`).
 
 ### Alternatif: jalankan dari dalam VM
 
 ```bash
-scp 01-setup-server.sh nextcloud ubuntu@192.168.100.75:/tmp/
+scp 01-setup-server.sh ubuntu@192.168.100.75:/tmp/
 ssh ubuntu@192.168.100.75
 cd /tmp
-bash 01-setup-server.sh          # helper ditemukan di /tmp/nextcloud
+bash 01-setup-server.sh
 ```
 
-### Yang dilakukan script (9 langkah)
+### Yang dilakukan script (11 langkah)
 
 | Langkah | Aksi |
 |---|---|
-| `[1/9]` | `apt install podman podman-compose bind9 bind9utils nginx ufw curl libnss3-tools` + unduh `mkcert` |
-| `[2/9]` | BIND9: zone `gns3.lab` (`ns1.gns3.lab`, `cloud.gns3.lab` → IP VM) + restart `named` |
-| `[3/9]` | Buat `~/nextcloud-podman/{nginx.conf,compose.yaml}` |
-| `[4/9]` | `podman-compose up -d` (db, redis, app, web) |
-| `[5/9]` | Tunggu `db` menerima koneksi + `/var/www/html/occ` muncul |
-| `[6/9]` | `occ maintenance:install` (idempoten) + set `trusted_domains` |
-| `[7/9]` | Vhost Nginx host HTTP (`:80` → `127.0.0.1:8080`) + UFW |
-| `[8/9]` | **HTTPS**: `mkcert -install` di VM → cert `cloud.gns3.lab` + `*.gns3.lab` + IP → vhost 443 + redirect 80→443 → `occ` `overwriteprotocol=https`, `overwrite.cli.url=https://<domain>` |
-| `[9/9]` | Pasang helper CLI ke `/usr/local/bin/nextcloud`, lalu cetak info root CA untuk diimpor ke host |
+| `[1/11]` | `apt install podman podman-compose bind9 bind9utils nginx ufw curl libnss3-tools fail2ban` + unduh `mkcert` |
+| `[2/11]` | BIND9: zone `gns3.lab` (`ns1.gns3.lab`, `cloud.gns3.lab` → IP VM) + restart `named` |
+| `[3/11]` | Buat `~/nextcloud-podman/{nginx.conf,compose.yaml}` (db, redis, app, web, cron) |
+| `[4/11]` | `podman-compose up -d` |
+| `[5/11]` | Tunggu `db` menerima koneksi + `/var/www/html/occ` muncul |
+| `[6/11]` | `occ maintenance:install` (idempoten) + set `trusted_domains` |
+| `[7/11]` | **Hardening**: password policy 12+, 2FA admin (TOTP), share link wajib password + expiry 7 hari, audit log, brute-force, APCu/Redis, cron background jobs, `chmod 640 config.php` |
+| `[8/11]` | Vhost Nginx host HTTP (`:80` → `127.0.0.1:8080`) + UFW |
+| `[9/11]` | **HTTPS**: `mkcert -install` di VM → cert `cloud.gns3.lab` + `*.gns3.lab` + IP → vhost 443 + redirect 80→443 + header keamanan → `occ` `overwriteprotocol=https`, `overwrite.cli.url=https://<domain>` |
+| `[10/11]` | **Fail2Ban** (jail Nextcloud + sshd) + script `/usr/local/bin/nextcloud-backup` + cron backup harian 02:00 + uji backup pertama |
+| `[11/11]` | Pasang helper CLI `nextcloud` (disematkan di dalam script) ke `/usr/local/bin/nextcloud`, lalu cetak info root CA untuk diimpor ke host |
+
+Ketentuan keamanan yang diterapkan script:
+
+- Password policy Nextcloud: minimal 12 karakter + wajib huruf besar/kecil, angka, simbol + cek password bocor (HaveIBeenPwned).
+- 2FA TOTP wajib untuk grup `admin` (login admin pertama kali akan meminta setup authenticator).
+- Public link sharing: wajib password dan kedaluwarsa otomatis 7 hari.
+- `admin_audit` aktif (log aktivitas kritis), brute-force protection aktif, log level 2.
+- Fail2Ban memantau `data/nextcloud.log` (5x login gagal dalam 5 menit → ban 1 jam).
+- Hardening `config.php` (640, milik `www-data`), memcache APCu + Redis, header keamanan (HSTS, nosniff, X-Frame-Options, Referrer-Policy).
+- Backup harian 3-2-1 lokal ke `~/nextcloud-backups/` (DB dump, `config/`, `data/`, `apps/`, daftar app) dengan maintenance mode otomatis; **salin ke lokasi off-site secara manual** untuk melengkapi 3-2-1.
 
 Script **aman dijalankan ulang** (idempoten): kalau Nextcloud sudah terpasang,
 langkah install dilewati; rule UFW yang sudah ada tidak diduplikasi; vhost + cert
@@ -106,7 +117,7 @@ script (lihat tabel [Konfigurasi default](#6-konfigurasi-default)).
 
 ```bash
 ssh ubuntu@192.168.100.75 '
-  podman ps                                          # 4 container Up
+  podman ps                                          # 5 container Up
   systemctl is-active nginx named ufw                # active semua
   podman exec -u www-data nextcloud-podman_app_1 php occ status | grep installed
   curl -s -o /dev/null -w "%{http_code} -> %{redirect_url}\n" -H "Host: cloud.gns3.lab" http://127.0.0.1/
@@ -306,8 +317,9 @@ podman exec -u www-data nextcloud-podman_app_1 php occ config:system:get trusted
 | `VM_IP` | dideteksi otomatis | override: `VM_IP=... bash 01-setup-server.sh` |
 | `PROJECT_DIR` | `~/nextcloud-podman` | lokasi `compose.yaml` + `nginx.conf` |
 | `DB_NAME` / `DB_USER` | `nextcloud` / `ncuser` | database MariaDB |
-| `DB_PASS` / `DB_ROOT_PASS` | lihat script | ganti sebelum dipakai di luar lab |
-| `NC_ADMIN` / `NC_ADMIN_PASS` | `admin` / `AdminKuat2026!` | akun admin Nextcloud |
+| `DB_PASS` / `DB_ROOT_PASS` | lihat script | bisa dioverride lewat env; ganti sebelum dipakai di luar lab |
+| `NC_ADMIN` / `NC_ADMIN_PASS` | `admin` / `AdminKuat2026!` | bisa dioverride lewat env |
+| Backup | `~/nextcloud-backups/` | cron harian 02:00 (`/etc/cron.d/nextcloud-backup`), retensi 14 hari |
 | `VM_USER` | `ubuntu` | dipakai `02-import-ca.sh` |
 
 Helper `nextcloud` membaca env berikut:
