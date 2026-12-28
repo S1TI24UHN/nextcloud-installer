@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# =============================================================================
+# nc-installer — pembungkus installer + menu Nextcloud
+#
+# Pemakaian:
+#   nc-installer                  Tampilkan bantuan + menu interaktif
+#   nc-installer install          Jalankan 01-setup-server.sh
+#   nc-installer status           Tampilkan status Nextcloud
+#   nc-installer nextcloud ...    Teruskan perintah ke helper CLI `nextcloud`
+#   nc-installer --help | -h      Tampilkan bantuan ini
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SETUP_SCRIPT="${NC_INSTALLER_SETUP_SCRIPT:-$SCRIPT_DIR/01-setup-server.sh}"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+show_help() {
+  cat <<'HELP'
+nc-installer — installer & menu Nextcloud
+
+Pemakaian:
+  nc-installer                 Tampilkan bantuan + menu interaktif
+  nc-installer install         Jalankan installer (01-setup-server.sh)
+  nc-installer status          Tampilkan status Nextcloud
+  nc-installer nextcloud ...   Teruskan perintah ke helper CLI `nextcloud`
+  nc-installer --help | -h     Tampilkan bantuan ini
+
+Menu interaktif (nc-installer tanpa argumen):
+  1) Install / setup server Nextcloud  (01-setup-server.sh)
+  2) Cek status Nextcloud
+  3) Bantuan helper nextcloud
+  0) Keluar
+
+Contoh:
+  nc-installer install
+  VM_IP=192.168.100.75 nc-installer install
+  nc-installer nextcloud add user
+  nc-installer status
+HELP
+}
+
+cmd_install() {
+  [[ $# -eq 0 ]] || die "perintah 'install' tidak menerima argumen (gunakan env, mis. VM_IP=... nc-installer install)"
+  [[ -f "$SETUP_SCRIPT" ]] || die "01-setup-server.sh tidak ditemukan di: $SETUP_SCRIPT"
+  echo ">> Menjalankan installer: $SETUP_SCRIPT"
+  echo
+  bash "$SETUP_SCRIPT"
+}
+
+cmd_status() {
+  command -v nextcloud >/dev/null 2>&1 \
+    || die "helper 'nextcloud' belum terpasang. Jalankan dulu: nc-installer install"
+  nextcloud status
+}
+
+cmd_nextcloud() {
+  command -v nextcloud >/dev/null 2>&1 \
+    || die "helper 'nextcloud' belum terpasang. Jalankan dulu: nc-installer install"
+  nextcloud "$@"
+}
+
+run_menu() {
+  show_help
+  echo
+  # Tanpa TTY (mis. dipanggil dari script/pipe) cukup tampilkan bantuan.
+  [[ -t 0 ]] || return 0
+
+  local choice
+  while :; do
+    echo "------------------------------------------------------------"
+    read -r -p "Pilih menu [0-3]: " choice || { echo; exit 0; }
+    case "$choice" in
+      1|install)
+        cmd_install
+        return 0 ;;
+      2|status)
+        cmd_status
+        return 0 ;;
+      3|help|nextcloud)
+        cmd_nextcloud help
+        return 0 ;;
+      0|q|exit)
+        echo "Keluar."
+        return 0 ;;
+      *)
+        echo "Pilihan tidak valid: $choice" ;;
+    esac
+  done
+}
+
+main() {
+  local cmd="${1:-}"
+  [[ $# -gt 0 ]] && shift || true
+  case "$cmd" in
+    ""|menu)          run_menu ;;
+    install)          cmd_install "$@" ;;
+    status)           cmd_status ;;
+    nextcloud)        cmd_nextcloud "$@" ;;
+    help|-h|--help)   show_help ;;
+    *)
+      echo "ERROR: perintah tidak dikenal: $cmd" >&2
+      echo
+      show_help
+      exit 1 ;;
+  esac
+}
+
+main "$@"

@@ -20,6 +20,7 @@ di VM, termasuk HTTPS** (mkcert dibuat di VM). Host cuma perlu impor root CA-nya
 
 | File | Dijalankan di | Fungsi |
 |---|---|---|
+| `nc-installer` | VM/host (folder yang sama dengan `01-setup-server.sh`) | Pembungkus: menu interaktif, `install`, `status`, `nextcloud ...` |
 | `01-setup-server.sh` | **di dalam VM Ubuntu** | Podman, BIND9, Nginx HTTP, stack Nextcloud, UFW, **HTTPS via mkcert**, CLI `nextcloud` |
 | `02-import-ca.sh` | **di host** (opsional) | Ambil `rootCA.pem` dari VM → impor ke trust store host |
 | `nextcloud` | sumber helper (disematkan ke `01-setup-server.sh`) | CLI manajemen user, group, trusted domain — terpasang di VM sebagai `/usr/local/bin/nextcloud` |
@@ -54,10 +55,14 @@ Di **VM**:
 ```bash
 cd NextCloud/
 
-# 1) kirim script installer ke VM (helper `nextcloud` sudah disematkan di dalamnya)
-scp 01-setup-server.sh ubuntu@192.168.100.75:/tmp/
+# 1) kirim script installer + nc-installer ke VM (helper `nextcloud` sudah disematkan)
+scp 01-setup-server.sh nc-installer ubuntu@192.168.100.75:/tmp/
 
-# 2) jalankan di VM (lewat ssh)
+# 2a) jalankan lewat nc-installer (tanpa argumen = menu, atau langsung install)
+ssh ubuntu@192.168.100.75 'bash /tmp/nc-installer install'
+ssh ubuntu@192.168.100.75 'bash /tmp/nc-installer'          # menu interaktif
+
+# 2b) atau jalankan langsung 01-setup-server.sh
 ssh ubuntu@192.168.100.75 'bash /tmp/01-setup-server.sh'
 ```
 
